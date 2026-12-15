@@ -9,20 +9,14 @@ Bounce is the first Leveraged Token product on HyperEVM, powered by Hyperliquid 
 - **GlobalStorage**: The central registry and configuration hub for the protocol. It stores addresses of all major modules and key parameters (fees, minimums, etc.).
 - **LeveragedToken**: ERC20 tokens representing leveraged positions on underlying assets. Minting and redemption are handled via this contract, with all accounting and fee logic.
 - **Factory**: Deploys new leveraged tokens via proxies, allowing for upgradability and modularity.
-- **Referrals**: Manages the referral system, allowing users to register codes, join with referrals, and claim rebates.
+- **ReferralsV2**: Current referral contract for generating codes after meeting a volume threshold, joining by code and claiming rebates. The older `Referrals` contract is retained for legacy claims.
 - **HyperliquidHandler**: Provides on-chain read access to off-chain or precompiled data (e.g., market prices, positions) for leveraged token valuation.
 - **Ownable**: Minimal ownable pattern for access control.
 - **Utilities/Constants**: Math helpers (`ScaledNumber`), config values, and address constants.
 
-## Off Chain Automation Layer
+## Bridge Settlement and Quotes
 
-While it is out of scope of the Solidity side of the protocol, it's probably useful to note how the off chain automation layer works and integrates with the Smart contracts. The automation side is responsible for two main functions:
-
-- Moving funds between the Leveraged Tokens and the HyperCore (i.e. processing deposits and redemptions)
-- Rebalancing the leveraged tokens to maintain their target leverage
-
-The rebalancing doesn't have any touch points with the smart contracts, other than querying the `targetLeverage`. However the moving of funds has some overlap. Because the funds will be deposited in HyperLiquid, there won't be idle funds to redeem by default. Users first call `prepareRedeem`. Which the automation scripts then pick up on and send funds back to the smart contract, which can then be redeemed with `executeRedemptions`. Similarly, the automation scripts listen out for mint events, and then call `bridgeToPerp` or `bridgeFromPerp` to handle this for processing.
-
+After `bridgeToCore` or `bridgeToEvm`, check `isFrozen()` before quoting. Do not rely on a timer. While `isFrozen()` is `true`, `exchangeRate()`, `totalAssets()` and conversions based on them are indicative only, and `mint`, `redeem` and `executeRedemptions` are blocked with `BridgeSettlementPending`.
 
 ## Redeem Flow
 
@@ -51,6 +45,12 @@ Anything in `helpers` is considered out of the scope of the core protocol
   - `perpDexIndex`: The Hyperliquid perp dex index this leveraged token routes to (0 for the validator-operated dex, non-zero for HIP-3 dexes).
   - `_checkpoint`: Accrues streaming fees over time.
 
+`mint(address,uint256,uint256)` still works. The `mint(address,uint256,uint256,string)` overload optionally binds the caller, not the token recipient, to a referral code. Passing an empty string skips binding.
+
+### LeveragedTokenHelper
+
+`LeveragedTokenHelper` results that include an exchange rate or total assets include an `isFrozen` flag per token. `getExchangeRateSnapshot(address[])` returns a snapshot for factory tokens and any additional token addresses supplied. Pair the helper address and ABI from the same release of `@bouncetech/contracts`. The matching exports are in [version 1.8.0](https://www.npmjs.com/package/@bouncetech/contracts/v/1.8.0).
+
 ### Factory
 
 - **Purpose**: Deploys new leveraged tokens as upgradeable proxies.
@@ -69,14 +69,14 @@ Anything in `helpers` is considered out of the scope of the core protocol
 - **Key Functions**:
   - `_implementation`: Returns current implementation address.
 
-### Referrals
+### ReferralsV2
 
-- **Purpose**: Referral system for user growth and fee rebates.
-- **Integration**: Used by `LeveragedToken` for fee rebates. Users register codes, join with referrals, and claim rebates.
-- **Key Functions**:
-  - `addReferrer`, `removeReferrer`: Owner manages referrers and codes.
-  - `joinWithReferral`: User joins with a referral code.
-  - `donateRebates`, `claimRebates`: Handle and claim fee rebates.
+- **Purpose**: Current referral contract for generating codes after meeting a volume threshold, joining by code and claiming rebates.
+- **Integration**: Use the `REFERRALS_V2_ADDRESS` proxy export for V2. The older `Referrals` contract is retained for legacy claims.
+- **Public Functions**:
+  - `generateCode`: Generates a referral code after meeting the volume threshold.
+  - `joinWithReferral`: Joins with a referral code.
+  - `claimRebates`: Claims fee rebates.
 
 ### HyperliquidHandler
 

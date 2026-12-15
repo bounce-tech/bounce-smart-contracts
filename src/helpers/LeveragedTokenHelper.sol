@@ -45,6 +45,7 @@ interface ILeveragedTokenHelper {
         uint256 balanceOf;
         bool mintPaused;
         bool isStandbyMode;
+        bool isFrozen;
     }
 
     struct LeveragedTokenPositionData {
@@ -67,6 +68,7 @@ interface ILeveragedTokenHelper {
         uint256 usdcPerpBalance;
         uint256 totalAssets;
         uint256 notionalValue;
+        bool isFrozen;
     }
 
     struct LeveragedTokensSnapshot {
@@ -79,11 +81,28 @@ interface ILeveragedTokenHelper {
     struct TotalAssets {
         address leveragedTokenAddress;
         uint256 totalAssets;
+        bool isFrozen;
     }
 
     struct ExchangeRates {
         address leveragedTokenAddress;
         uint256 exchangeRate;
+        bool isFrozen;
+    }
+
+    struct ExchangeRateToken {
+        address leveragedTokenAddress;
+        uint256 exchangeRate;
+        uint256 baseAssetContractBalance;
+        uint256 totalAssets;
+        bool isFrozen;
+    }
+
+    struct ExchangeRateSnapshot {
+        uint256 blockNumber;
+        uint256 blockTimestamp;
+        uint256 l1BlockNumber;
+        ExchangeRateToken[] tokens;
     }
 
     function getLeveragedTokens() external view returns (LeveragedTokenData[] memory);
@@ -106,6 +125,11 @@ interface ILeveragedTokenHelper {
     function getTotalAssets() external view returns (TotalAssets[] memory);
 
     function getExchangeRates() external view returns (ExchangeRates[] memory);
+
+    function getExchangeRateSnapshot(address[] calldata extraTokens_)
+        external
+        view
+        returns (ExchangeRateSnapshot memory);
 }
 
 contract LeveragedTokenHelper is ILeveragedTokenHelper {
@@ -130,11 +154,12 @@ contract LeveragedTokenHelper is ILeveragedTokenHelper {
         returns (LeveragedTokenData[] memory)
     {
         address[] memory lts_ = _GLOBAL_STORAGE.factory().lts();
+        uint8 baseAssetDecimals_ = IERC20Metadata(_GLOBAL_STORAGE.baseAsset()).decimals();
         uint256 heldTokensCount = 0;
         LeveragedTokenData[] memory leveragedTokenData = new LeveragedTokenData[](lts_.length);
 
         for (uint256 i = 0; i < lts_.length; i++) {
-            LeveragedTokenData memory leveragedTokenData_ = _getLeveragedTokenData(lts_[i], user_);
+            LeveragedTokenData memory leveragedTokenData_ = _getLeveragedTokenData(lts_[i], user_, baseAssetDecimals_);
             uint256 assetValue_ = leveragedTokenData_.balanceOf.mul(leveragedTokenData_.exchangeRate);
             bool isHeld_ = assetValue_ >= _MIN_ASSET_VALUE_THRESHOLD;
             if (onlyHeld_ && !isHeld_) continue;
@@ -151,29 +176,43 @@ contract LeveragedTokenHelper is ILeveragedTokenHelper {
         return leveragedTokenData;
     }
 
-    function _getLeveragedTokenData(address leveragedTokenAddress_, address user_)
+    function _getLeveragedTokenData(address leveragedTokenAddress_, address user_, uint8 baseAssetDecimals_)
         internal
         view
         returns (LeveragedTokenData memory)
     {
         ILeveragedToken lt_ = ILeveragedToken(leveragedTokenAddress_);
+        uint256 totalAssets_ = lt_.totalAssets();
+        uint256 baseAssetBalance_ = lt_.baseAssetBalance();
         return LeveragedTokenData({
             leveragedToken: leveragedTokenAddress_,
             marketId: lt_.marketId(),
             targetAsset: lt_.targetAsset(),
             targetLeverage: lt_.targetLeverage(),
             isLong: lt_.isLong(),
-            exchangeRate: lt_.exchangeRate(),
-            baseAssetBalance: lt_.baseAssetBalance(),
-            totalAssets: lt_.totalAssets(),
+            exchangeRate: _exchangeRate(lt_, totalAssets_, baseAssetDecimals_),
+            baseAssetBalance: baseAssetBalance_,
+            totalAssets: totalAssets_,
             hyperliquidNotional: lt_.hyperliquidNotional(),
             userCredit: lt_.userCredit(user_),
             credit: lt_.credit(),
             agentData: _getAgentData(lt_),
             balanceOf: lt_.balanceOf(user_),
             mintPaused: lt_.mintPaused(),
-            isStandbyMode: _isStandbyMode(lt_)
+            isStandbyMode: _isStandbyMode(totalAssets_, baseAssetBalance_),
+            isFrozen: lt_.isFrozen()
         });
+    }
+
+    // Must match LeveragedToken.exchangeRate(); recomputed here so totalAssets() is read once per token.
+    function _exchangeRate(ILeveragedToken lt_, uint256 totalAssets_, uint8 baseAssetDecimals_)
+        internal
+        view
+        returns (uint256)
+    {
+        uint256 totalSupply_ = lt_.totalSupply();
+        if (totalSupply_ == 0) return 1e18;
+        return totalAssets_.scaleFrom(baseAssetDecimals_).div(totalSupply_);
     }
 
     function getLeveragedTokensCoreData() external view override returns (LeveragedTokenCoreData[] memory) {
@@ -297,19 +336,60 @@ contract LeveragedTokenHelper is ILeveragedTokenHelper {
         TotalAssets[] memory totalAssets = new TotalAssets[](lts_.length);
         for (uint256 i = 0; i < lts_.length; i++) {
             ILeveragedToken lt_ = ILeveragedToken(lts_[i]);
-            totalAssets[i] = TotalAssets({leveragedTokenAddress: address(lt_), totalAssets: lt_.totalAssets()});
+            totalAssets[i] = TotalAssets({
+                leveragedTokenAddress: address(lt_), totalAssets: lt_.totalAssets(), isFrozen: lt_.isFrozen()
+            });
         }
         return totalAssets;
     }
 
     function getExchangeRates() external view override returns (ExchangeRates[] memory) {
+        return _getExchangeRates();
+    }
+
+    function getExchangeRateSnapshot(address[] calldata extraTokens_)
+        external
+        view
+        override
+        returns (ExchangeRateSnapshot memory)
+    {
+        address[] memory lts_ = _GLOBAL_STORAGE.factory().lts();
+        uint256 factoryLen_ = lts_.length;
+        ExchangeRateToken[] memory tokens_ = new ExchangeRateToken[](factoryLen_ + extraTokens_.length);
+        for (uint256 i = 0; i < tokens_.length; i++) {
+            address token_ = i < factoryLen_ ? lts_[i] : extraTokens_[i - factoryLen_];
+            tokens_[i] = _readToken(token_);
+        }
+
+        return ExchangeRateSnapshot({
+            blockNumber: block.number,
+            blockTimestamp: block.timestamp,
+            l1BlockNumber: PrecompileLib.l1BlockNumber(),
+            tokens: tokens_
+        });
+    }
+
+    function _getExchangeRates() internal view returns (ExchangeRates[] memory) {
         address[] memory lts_ = _GLOBAL_STORAGE.factory().lts();
         ExchangeRates[] memory exchangeRates = new ExchangeRates[](lts_.length);
         for (uint256 i = 0; i < lts_.length; i++) {
             ILeveragedToken lt_ = ILeveragedToken(lts_[i]);
-            exchangeRates[i] = ExchangeRates({leveragedTokenAddress: address(lt_), exchangeRate: lt_.exchangeRate()});
+            exchangeRates[i] = ExchangeRates({
+                leveragedTokenAddress: address(lt_), exchangeRate: lt_.exchangeRate(), isFrozen: lt_.isFrozen()
+            });
         }
         return exchangeRates;
+    }
+
+    function _readToken(address token_) internal view returns (ExchangeRateToken memory) {
+        ILeveragedToken lt_ = ILeveragedToken(token_);
+        return ExchangeRateToken({
+            leveragedTokenAddress: token_,
+            exchangeRate: lt_.exchangeRate(),
+            baseAssetContractBalance: lt_.baseAssetBalance(),
+            totalAssets: lt_.totalAssets(),
+            isFrozen: lt_.isFrozen()
+        });
     }
 
     function _getLeveragedTokenSnapshotData(address leveragedTokenAddress_)
@@ -330,15 +410,15 @@ contract LeveragedTokenHelper is ILeveragedTokenHelper {
             usdcSpotBalance: hh_.spotUsdc(leveragedTokenAddress_),
             usdcPerpBalance: hh_.perpUsdc(leveragedTokenAddress_, perpDexIndex_),
             totalAssets: lt_.totalAssets(),
-            notionalValue: notionalValue_
+            notionalValue: notionalValue_,
+            isFrozen: lt_.isFrozen()
         });
     }
 
-    function _isStandbyMode(ILeveragedToken lt_) internal view returns (bool) {
-        uint256 totalAssets_ = lt_.totalAssets();
+    function _isStandbyMode(uint256 totalAssets_, uint256 baseAssetBalance_) internal pure returns (bool) {
         if (totalAssets_ == 0) return true;
 
-        uint256 ratio_ = lt_.baseAssetBalance().div(totalAssets_);
+        uint256 ratio_ = baseAssetBalance_.div(totalAssets_);
 
         return ratio_ >= _STANDBY_THRESHOLD;
     }

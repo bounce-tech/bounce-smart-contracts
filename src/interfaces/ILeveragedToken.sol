@@ -21,6 +21,7 @@ interface ILeveragedToken is IERC20Metadata {
     error LeveragedTokenNotActivated();
     error NoAvailableSlot();
     error InvalidMarketId();
+    error BridgeSettlementPending();
 
     event Mint(address indexed minter, address indexed to, uint256 baseAmount, uint256 ltAmount);
     event Redeem(address indexed sender, address indexed to, uint256 ltAmount, uint256 baseAmount);
@@ -53,14 +54,22 @@ interface ILeveragedToken is IERC20Metadata {
 
     function lastCheckpoint() external view returns (uint256);
 
+    /// @dev Priced with `exchangeRate()`, so it may be inaccurate while `isFrozen()` is true.
     function baseToLtAmount(uint256 baseAmount_) external view returns (uint256);
 
+    /// @dev Priced with `exchangeRate()`, so it may be inaccurate while `isFrozen()` is true.
     function ltToBaseAmount(uint256 ltAmount_) external view returns (uint256);
 
+    /// @notice Base asset value of one leveraged token, in 18 decimals.
+    /// @dev May be inaccurate while `isFrozen()` is true, because a bridge may not have settled yet.
+    /// Integrators should not use it as a price until `isFrozen()` returns false.
     function exchangeRate() external view returns (uint256);
 
     function baseAssetBalance() external view returns (uint256);
 
+    /// @notice Total base asset value held on HyperEVM and HyperCore, in base asset decimals.
+    /// @dev May be inaccurate while `isFrozen()` is true, because a bridge may not have settled yet.
+    /// Integrators should not use it as a price until `isFrozen()` returns false.
     function totalAssets() external view returns (uint256);
 
     function hyperliquidNotional() external view returns (uint256);
@@ -79,11 +88,25 @@ interface ILeveragedToken is IERC20Metadata {
 
     function mintPaused() external view returns (bool);
 
+    function frozenUntil() external view returns (uint256);
+
+    function frozenUntilL1Block() external view returns (uint256);
+
+    /// @notice True for a few seconds after each `bridgeToCore` or `bridgeToEvm`, until both 5 seconds and
+    /// 20 Hyperliquid L1 blocks have passed.
+    /// @dev While true, `mint`, `redeem` and `executeRedemptions` revert with `BridgeSettlementPending`, and
+    /// `totalAssets`, `exchangeRate`, `baseToLtAmount` and `ltToBaseAmount` may be inaccurate.
+    function isFrozen() external view returns (bool);
+
     function pendingRedemptions() external view returns (address[] memory);
 
     function setMintPaused(bool mintPaused_) external;
 
     function mint(address to_, uint256 baseAmount_, uint256 minOut_) external returns (uint256);
+
+    function mint(address to_, uint256 baseAmount_, uint256 minOut_, string calldata referralCode_)
+        external
+        returns (uint256);
 
     function redeem(address to_, uint256 ltAmount_, uint256 minBaseAmount_) external returns (uint256);
 
